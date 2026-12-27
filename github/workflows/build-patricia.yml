@@ -1,0 +1,126 @@
+name: Build Patricia OEX APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build-patricia.yml']
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKG=com.patricia.oex
+          W="$PWD/work"; mkdir -p "$W"; cd "$W"
+
+          # Source engine (commit dikunci supaya hasil konsisten)
+          git init -q src && cd src
+          git fetch -q --depth 1 https://github.com/Adam-Kulju/Patricia a2169f30ed4bb53a1d7ad98b2a105f09ffa2ecb8
+          git checkout -q FETCH_HEAD
+          cd "$W"
+
+          # Compile engine untuk HP ARM64
+          TC="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p apk/lib/arm64-v8a
+          cd src/engine
+          "$TC/aarch64-linux-android21-clang" -O3 -c src/fathom/src/tbprobe.c -o "$W/tbprobe.o"
+          "$TC/aarch64-linux-android21-clang++" -O3 -std=c++20 -ffast-math -pthread -static-libstdc++ \
+            -Wl,-z,max-page-size=16384 src/patricia.cpp "$W/tbprobe.o" -lm \
+            -o "$W/apk/lib/arm64-v8a/libpatricia.so"
+          "$TC/llvm-strip" "$W/apk/lib/arm64-v8a/libpatricia.so"
+          cd "$W"
+
+          # File aplikasi Android (format Open Exchange / OEX)
+          mkdir -p res/xml res/values java classes dex assets
+          cp src/LICENSE assets/LICENSE_Patricia.txt
+
+          cat > AndroidManifest.xml <<XML
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="$PKG" android:versionCode="1" android:versionName="1.0">
+            <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34"/>
+            <application android:label="Patricia Engine" android:extractNativeLibs="true">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="intent.chess.provider.ENGINE"/>
+                </intent-filter>
+                <meta-data android:name="chess.provider.engine.authority" android:value="$PKG.provider"/>
+              </activity>
+              <provider android:name=".EngineProvider" android:authorities="$PKG.provider" android:exported="true"/>
+            </application>
+          </manifest>
+          XML
+
+          cat > res/xml/enginelist.xml <<XML
+          <?xml version="1.0" encoding="utf-8"?>
+          <engines>
+            <engine name="Patricia" filename="libpatricia.so" target="arm64-v8a"/>
+          </engines>
+          XML
+
+          cat > java/MainActivity.java <<JAVA
+          package $PKG;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.widget.TextView;
+          public class MainActivity extends Activity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  TextView t = new TextView(this);
+                  t.setPadding(48, 48, 48, 48);
+                  t.setTextSize(18);
+                  t.setText("Patricia Engine (OEX) terpasang.\nTambahkan lewat menu engine di aplikasi catur.\n\nPatricia (c) Adam Kulju, MIT License.");
+                  setContentView(t);
+              }
+          }
+          JAVA
+
+          cat > java/EngineProvider.java <<JAVA
+          package $PKG;
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.os.ParcelFileDescriptor;
+          import java.io.File;
+          import java.io.FileNotFoundException;
+          public class EngineProvider extends ContentProvider {
+              @Override public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+                  if (!"libpatricia.so".equals(uri.getLastPathSegment())) throw new FileNotFoundException();
+                  File f = new File(getContext().getApplicationInfo().nativeLibraryDir, "libpatricia.so");
+                  return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
+              }
+              @Override public boolean onCreate() { return true; }
+              @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
+              @Override public String getType(Uri u) { return "application/octet-stream"; }
+              @Override public Uri insert(Uri u, ContentValues v) { return null; }
+              @Override public int delete(Uri u, String s, String[] a) { return 0; }
+              @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+          }
+          JAVA
+
+          # Rakit dan tanda tangani APK
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          "$BT/aapt2" compile --dir res -o res.zip
+          "$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml -A assets res.zip -o base.apk
+          javac --release 8 -classpath "$JAR" -d classes java/*.java
+          "$BT/d8" --min-api 21 --lib "$JAR" --output dex $(find classes -name '*.class')
+          cp base.apk unaligned.apk
+          zip -qj unaligned.apk dex/classes.dex
+          (cd apk && zip -qr ../unaligned.apk lib)
+          "$BT/zipalign" -f 4 unaligned.apk aligned.apk
+          keytool -genkeypair -keystore k.jks -storepass patricia -keypass patricia -alias p \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname CN=Patricia
+          "$BT/apksigner" sign --ks k.jks --ks-pass pass:patricia --out Patricia-OEX.apk aligned.apk
+          "$BT/apksigner" verify Patricia-OEX.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Patricia-OEX-APK
+          path: work/Patricia-OEX.apk
